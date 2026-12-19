@@ -17,7 +17,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install requests
-        run: pip install requests
+        run: pip install requests matplotlib
 
       - name: Run Telegram test
         env:
