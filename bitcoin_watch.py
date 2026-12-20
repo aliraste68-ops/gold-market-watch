@@ -1,3 +1,4 @@
+
 import os
 import requests
 from datetime import datetime, timezone
@@ -9,20 +10,14 @@ BASE_URL = "https://data-api.binance.vision/api/v3/klines"
 SYMBOL = "BTCUSDT"
 MIN_SCORE = 86
 
-TIMEFRAMES = {
-    "1h": "روند اصلی",
-    "30m": "ساختار بازار",
-    "15m": "تأیید ورود"
-}
 
-
-def get_candles(interval):
+def get_candles(interval, limit=200):
     response = requests.get(
         BASE_URL,
         params={
             "symbol": SYMBOL,
             "interval": interval,
-            "limit": 200
+            "limit": limit
         },
         timeout=30
     )
@@ -31,7 +26,6 @@ def get_candles(interval):
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     data = response.json()
 
-    # فقط کندل‌های بسته‌شده
     candles = [c for c in data if int(c[6]) < now_ms]
 
     if len(candles) < 60:
@@ -48,6 +42,86 @@ def get_candles(interval):
         }
         for c in candles
     ]
+
+
+def send_telegram(message):
+    response = requests.post(
+        f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+        data={
+            "chat_id": CHAT_ID,
+            "text": message
+        },
+        timeout=30
+    )
+    response.raise_for_status()
+
+    result = response.json()
+    if not result.get("ok"):
+        raise RuntimeError("ارسال پیام تلگرام ناموفق بود")
+
+
+def check_momentum():
+    candles = get_candles("5m")
+
+    last = candles[-1]
+    previous = candles[-8:-1]
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    age = now_ms - last["close_time"]
+
+    if age > 5 * 60 * 1000:
+        print("کندل ۵ دقیقه‌ای به‌روز نیست.")
+        return None
+
+    last_range = last["high"] - last["low"]
+
+    previous_ranges = [
+        c["high"] - c["low"] for c in previous
+    ]
+
+    average_range = sum(previous_ranges) / 7
+
+    if average_range <= 0:
+        return None
+
+    ratio = last_range / average_range
+
+    if ratio < 3:
+        print(f"شتاب غیرعادی وجود ندارد. نسبت: {ratio:.2f}")
+        return None
+
+    if last["close"] > last["open"]:
+        direction = "صعودی 🟢"
+    elif last["close"] < last["open"]:
+        direction = "نزولی 🔴"
+    else:
+        direction = "بدون جهت مشخص ⚪"
+
+    return {
+        "direction": direction,
+        "range": last_range,
+        "average": average_range,
+        "ratio": ratio,
+        "close": last["close"],
+        "time": last["close_time"]
+    }
+
+
+def send_momentum_alert(momentum):
+    message = (
+        "🚨 هشدار شتاب بیت‌کوین\n\n"
+        f"نماد: {SYMBOL}\n"
+        f"جهت کندل: {momentum['direction']}\n"
+        f"قیمت بسته‌شدن: {momentum['close']:.2f}\n"
+        f"دامنه کندل: {momentum['range']:.2f}\n"
+        f"میانگین ۷ کندل قبل: {momentum['average']:.2f}\n"
+        f"نسبت شتاب: {momentum['ratio']:.2f} برابر\n\n"
+        "دامنه کندل ۵ دقیقه‌ای حداقل ۳ برابر میانگین "
+        "۷ کندل قبلی است.\n"
+        "⚠️ این هشدار به‌تنهایی سیگنال ورود نیست."
+    )
+
+    send_telegram(message)
 
 
 def ema(values, period):
@@ -69,7 +143,6 @@ def analyze():
     m30 = get_candles("30m")
     m15 = get_candles("15m")
 
-    # بررسی تازگی آخرین کندل بسته‌شده
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
 
     for candles, interval in [
@@ -155,7 +228,6 @@ def analyze():
         print("فعلاً ستاپ معتبر بیت‌کوین وجود ندارد.")
         return None
 
-    # امتیاز 100 فقط در صورت تأیید تمام شروط
     score = 100
 
     if score < MIN_SCORE:
@@ -164,6 +236,7 @@ def analyze():
     entry = last15["close"]
 
     true_ranges = []
+
     for i in range(1, len(m15)):
         current = m15[i]
         previous_close = m15[i - 1]["close"]
@@ -185,7 +258,6 @@ def analyze():
         risk = entry - sl
         tp1 = entry + risk
         tp2 = entry + 2 * risk
-
     else:
         swing = max(c["high"] for c in m15[-8:])
         sl = max(swing, entry + 1.5 * atr)
@@ -228,30 +300,24 @@ def send_alert(signal):
         "⚠️ هشدار آزمایشی؛ قبل از معامله بررسی شود."
     )
 
-    response = requests.post(
-        f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-        data={
-            "chat_id": CHAT_ID,
-            "text": message
-        },
-        timeout=30
-    )
-
-    response.raise_for_status()
-
-    if not response.json().get("ok"):
-        raise RuntimeError("ارسال پیام تلگرام ناموفق بود")
+    send_telegram(message)
 
 
 def main():
     if not TOKEN or not CHAT_ID:
         raise RuntimeError("تنظیمات اتصال تلگرام موجود نیست")
 
+    momentum = check_momentum()
+
+    if momentum:
+        send_momentum_alert(momentum)
+        print("هشدار شتاب ارسال شد.")
+
     signal = analyze()
 
     if signal:
         send_alert(signal)
-        print("هشدار بیت‌کوین ارسال شد.")
+        print("هشدار ستاپ بیت‌کوین ارسال شد.")
 
 
 if __name__ == "__main__":
