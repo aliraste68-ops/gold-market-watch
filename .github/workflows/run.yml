@@ -1,10 +1,10 @@
 name: Gold Watch Test
 
 on:
-  on:
   workflow_dispatch:
   schedule:
-    - cron: "*/5 * * * *":
+    - cron: "*/5 * * * *"
+
 jobs:
   test:
     runs-on: ubuntu-latest
