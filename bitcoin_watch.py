@@ -1,4 +1,3 @@
-
 import os
 import requests
 from datetime import datetime, timezone
@@ -60,11 +59,25 @@ def send_telegram(message):
         raise RuntimeError("ارسال پیام تلگرام ناموفق بود")
 
 
+def ema(values, period):
+    alpha = 2 / (period + 1)
+    result = [None] * (period - 1)
+
+    value = sum(values[:period]) / period
+    result.append(value)
+
+    for price in values[period:]:
+        value = alpha * price + (1 - alpha) * value
+        result.append(value)
+
+    return result
+
+
 def check_momentum():
     candles = get_candles("5m")
 
     last = candles[-1]
-    previous = candles[-8:-1]
+    previous = candles[-6:-1]
 
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     age = now_ms - last["close_time"]
@@ -79,7 +92,7 @@ def check_momentum():
         c["high"] - c["low"] for c in previous
     ]
 
-    average_range = sum(previous_ranges) / 7
+    average_range = sum(previous_ranges) / 5
 
     if average_range <= 0:
         return None
@@ -95,7 +108,7 @@ def check_momentum():
     elif last["close"] < last["open"]:
         direction = "نزولی 🔴"
     else:
-        direction = "بدون جهت مشخص ⚪"
+        return None
 
     return {
         "direction": direction,
@@ -114,103 +127,107 @@ def send_momentum_alert(momentum):
         f"جهت کندل: {momentum['direction']}\n"
         f"قیمت بسته‌شدن: {momentum['close']:.2f}\n"
         f"دامنه کندل: {momentum['range']:.2f}\n"
-        f"میانگین ۷ کندل قبل: {momentum['average']:.2f}\n"
+        f"میانگین ۵ کندل قبل: {momentum['average']:.2f}\n"
         f"نسبت شتاب: {momentum['ratio']:.2f} برابر\n\n"
-        "دامنه کندل ۵ دقیقه‌ای حداقل ۳ برابر میانگین "
-        "۷ کندل قبلی است.\n"
+        "دامنه کندل بسته‌شده ۵ دقیقه‌ای حداقل "
+        "۳ برابر میانگین ۵ کندل قبلی است.\n"
         "⚠️ این هشدار به‌تنهایی سیگنال ورود نیست."
     )
 
     send_telegram(message)
 
 
-def ema(values, period):
-    alpha = 2 / (period + 1)
-    result = [None] * (period - 1)
+def calculate_atr(candles, period=14):
+    true_ranges = []
 
-    value = sum(values[:period]) / period
-    result.append(value)
+    for i in range(1, len(candles)):
+        current = candles[i]
+        previous_close = candles[i - 1]["close"]
 
-    for price in values[period:]:
-        value = alpha * price + (1 - alpha) * value
-        result.append(value)
+        true_ranges.append(max(
+            current["high"] - current["low"],
+            abs(current["high"] - previous_close),
+            abs(current["low"] - previous_close)
+        ))
 
-    return result
+    if len(true_ranges) < period:
+        return 0
+
+    return sum(true_ranges[-period:]) / period
 
 
 def analyze():
-    h1 = get_candles("1h")
-    m30 = get_candles("30m")
     m15 = get_candles("15m")
+    m5 = get_candles("5m")
+    m3 = get_candles("3m")
 
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
 
     for candles, interval in [
-        (h1, 60),
-        (m30, 30),
-        (m15, 15)
+        (m15, 15),
+        (m5, 5),
+        (m3, 3)
     ]:
         age = now_ms - candles[-1]["close_time"]
+
         if age > interval * 4 * 60 * 1000:
-            print(f"داده {interval} دقیقه‌ای قدیمی است")
+            print(f"داده {interval} دقیقه‌ای قدیمی است.")
             return None
 
-    close_h1 = [c["close"] for c in h1]
-    close_m30 = [c["close"] for c in m30]
-
-    ema20_h1 = ema(close_h1, 20)
-    ema50_h1 = ema(close_h1, 50)
-
-    ema20_m30 = ema(close_m30, 20)
-    ema50_m30 = ema(close_m30, 50)
+    # روند اصلی ۱۵ دقیقه با مووینگ ۲۰
+    close15 = [c["close"] for c in m15]
+    ema20_15 = ema(close15, 20)
 
     bullish_trend = (
-        ema20_h1[-1] > ema50_h1[-1]
-        and close_h1[-1] > ema20_h1[-1]
+        close15[-1] > ema20_15[-1]
+        and ema20_15[-1] > ema20_15[-4]
     )
 
     bearish_trend = (
-        ema20_h1[-1] < ema50_h1[-1]
-        and close_h1[-1] < ema20_h1[-1]
+        close15[-1] < ema20_15[-1]
+        and ema20_15[-1] < ema20_15[-4]
     )
 
-    bullish_structure = ema20_m30[-1] > ema50_m30[-1]
-    bearish_structure = ema20_m30[-1] < ema50_m30[-1]
+    # ساختار ۵ دقیقه و مووینگ ۲۰
+    close5 = [c["close"] for c in m5]
+    ema20_5 = ema(close5, 20)
 
-    previous = m30[-21:-1]
-    resistance = max(c["high"] for c in previous)
-    support = min(c["low"] for c in previous)
+    last5 = m5[-1]
+    previous5 = m5[-21:-1]
 
-    last30 = m30[-1]
+    resistance = max(c["high"] for c in previous5)
+    support = min(c["low"] for c in previous5)
 
     buy_break = (
-        last30["close"] > resistance
-        and last30["close"] > last30["open"]
+        last5["close"] > resistance
+        and last5["close"] > ema20_5[-1]
+        and last5["close"] > last5["open"]
     )
 
     sell_break = (
-        last30["close"] < support
-        and last30["close"] < last30["open"]
+        last5["close"] < support
+        and last5["close"] < ema20_5[-1]
+        and last5["close"] < last5["open"]
     )
 
-    last15 = m15[-1]
-    previous15 = m15[-2]
+    # تأیید ورود در تایم‌فریم ۳ دقیقه
+    last3 = m3[-1]
+    previous3 = m3[-2]
 
     buy_confirm = (
-        last15["close"] > last15["open"]
-        and last15["close"] > previous15["high"]
+        last3["close"] > last3["open"]
+        and last3["close"] > previous3["high"]
     )
 
     sell_confirm = (
-        last15["close"] < last15["open"]
-        and last15["close"] < previous15["low"]
+        last3["close"] < last3["open"]
+        and last3["close"] < previous3["low"]
     )
 
     direction = None
 
     if (
         bullish_trend
-        and bullish_structure
         and buy_break
         and buy_confirm
     ):
@@ -218,7 +235,6 @@ def analyze():
 
     elif (
         bearish_trend
-        and bearish_structure
         and sell_break
         and sell_confirm
     ):
@@ -233,33 +249,22 @@ def analyze():
     if score < MIN_SCORE:
         return None
 
-    entry = last15["close"]
-
-    true_ranges = []
-
-    for i in range(1, len(m15)):
-        current = m15[i]
-        previous_close = m15[i - 1]["close"]
-
-        true_ranges.append(max(
-            current["high"] - current["low"],
-            abs(current["high"] - previous_close),
-            abs(current["low"] - previous_close)
-        ))
-
-    atr = sum(true_ranges[-14:]) / 14
+    entry = last3["close"]
+    atr = calculate_atr(m3)
 
     if atr <= 0:
         return None
 
+    # حد ضرر و اهداف بر اساس ساختار ۳ دقیقه
     if direction == "BUY":
-        swing = min(c["low"] for c in m15[-8:])
+        swing = min(c["low"] for c in m3[-8:])
         sl = min(swing, entry - 1.5 * atr)
         risk = entry - sl
         tp1 = entry + risk
         tp2 = entry + 2 * risk
+
     else:
-        swing = max(c["high"] for c in m15[-8:])
+        swing = max(c["high"] for c in m3[-8:])
         sl = max(swing, entry + 1.5 * atr)
         risk = sl - entry
         tp1 = entry - risk
@@ -294,9 +299,9 @@ def send_alert(signal):
         f"حد ضرر: {signal['sl']:.2f}\n"
         f"هدف اول: {signal['tp1']:.2f}\n"
         f"هدف دوم: {signal['tp2']:.2f}\n\n"
-        "۱ ساعت: روند اصلی\n"
-        "۳۰ دقیقه: شکست ساختار\n"
-        "۱۵ دقیقه: تأیید ورود\n\n"
+        "۱۵ دقیقه: روند اصلی با مووینگ ۲۰\n"
+        "۵ دقیقه: شکست ساختار و موقعیت نسبت به مووینگ ۲۰\n"
+        "۳ دقیقه: تأیید ورود\n\n"
         "⚠️ هشدار آزمایشی؛ قبل از معامله بررسی شود."
     )
 
