@@ -61,7 +61,6 @@ def request_with_retry(method, url, **kwargs):
             )
 
             response.raise_for_status()
-
             return response
 
         except requests.exceptions.RequestException as exc:
@@ -76,9 +75,7 @@ def request_with_retry(method, url, **kwargs):
             )
 
             if attempt < RETRY_ATTEMPTS:
-                delay = attempt * 3
-                logging.info("Retrying in %s seconds...", delay)
-                time.sleep(delay)
+                time.sleep(attempt * 3)
 
     raise RuntimeError(
         f"Network request failed after {RETRY_ATTEMPTS} attempts: {last_error}"
@@ -174,7 +171,6 @@ def get_bars(interval):
 
     bars.sort(key=lambda x: x["time"])
 
-    # Remove duplicate timestamps.
     unique = {}
 
     for candle in bars:
@@ -333,13 +329,11 @@ def analyze():
 
     logging.info("Starting gold market analysis")
 
-    # Main timeframes
     b30 = get_bars("30m")
     b15 = get_bars("15m")
     b5 = get_bars("5m")
     b1 = get_bars("1m")
 
-    # Data freshness validation
     if not fresh(b30, 30):
         logging.warning("30m data is stale")
         return None
@@ -357,7 +351,7 @@ def analyze():
         return None
 
     # -----------------------------------------------------
-    # 30m MAIN TREND
+    # 30m MAIN TREND - EMA20 ONLY
     # -----------------------------------------------------
 
     close30 = [
@@ -365,16 +359,14 @@ def analyze():
     ]
 
     ema20 = ema(close30, 20)
-    ema50 = ema(close30, 50)
 
-    up30 = (
-        ema20[-1] > ema50[-1]
-        and close30[-1] > ema20[-1]
-    )
+    up30 = close30[-1] > ema20[-1]
+    down30 = close30[-1] < ema20[-1]
 
-    down30 = (
-        ema20[-1] < ema50[-1]
-        and close30[-1] < ema20[-1]
+    logging.info(
+        "30m EMA20 trend: BUY=%s SELL=%s",
+        up30,
+        down30
     )
 
     # -----------------------------------------------------
@@ -386,6 +378,7 @@ def analyze():
     previous15 = b15[-21:-1]
 
     if len(previous15) != 20:
+        logging.warning("Not enough candles for 15m structure")
         return None
 
     resistance15 = max(
@@ -455,7 +448,18 @@ def analyze():
 
     if direction is None:
 
-        logging.info("No valid trading setup")
+        logging.info(
+            "No valid setup | EMA20 trend=%s | "
+            "15m BUY=%s SELL=%s | Momentum=%s | "
+            "1m BUY=%s SELL=%s",
+            "BUY" if up30 else "SELL" if down30 else "NEUTRAL",
+            buy_structure,
+            sell_structure,
+            momentum_direction,
+            buy_entry,
+            sell_entry
+        )
+
         return None
 
     # -----------------------------------------------------
@@ -557,7 +561,7 @@ def draw_chart(signal):
     )
 
     datasets = [
-        (signal["b30"], "30 MIN - MAIN TREND"),
+        (signal["b30"], "30 MIN - EMA20 MAIN TREND"),
         (signal["b15"], "15 MIN - STRUCTURE"),
         (signal["b5"], "5 MIN - MOMENTUM"),
         (signal["b1"], "1 MIN - ENTRY")
@@ -728,7 +732,7 @@ def send_signal(signal):
         f"TP2: {signal['tp2']:.2f}\n\n"
         f"ATR: {signal['atr']:.2f}\n"
         f"Risk: {signal['risk']:.2f}\n\n"
-        "30m: Main trend confirmed\n"
+        "30m: Price position relative to EMA20 confirmed\n"
         "15m: Structure breakout confirmed\n"
         "5m: Momentum >= 3x previous 5 candles\n"
         "1m: Entry confirmation\n\n"
@@ -744,62 +748,69 @@ def send_signal(signal):
 
     last_error = None
 
-    for attempt in range(1, RETRY_ATTEMPTS + 1):
+    try:
 
-        try:
+        for attempt in range(1, RETRY_ATTEMPTS + 1):
 
-            image.seek(0)
+            try:
 
-            response = session.post(
-                url,
-                data={
-                    "chat_id": CHAT_ID,
-                    "caption": caption
-                },
-                files={
-                    "photo": (
-                        "gold_chart.png",
-                        image,
-                        "image/png"
-                    )
-                },
-                timeout=TELEGRAM_TIMEOUT
-            )
+                image.seek(0)
 
-            response.raise_for_status()
-
-            result = response.json()
-
-            if not result.get("ok"):
-                raise RuntimeError(
-                    "Telegram rejected the chart"
+                response = session.post(
+                    url,
+                    data={
+                        "chat_id": CHAT_ID,
+                        "caption": caption
+                    },
+                    files={
+                        "photo": (
+                            "gold_chart.png",
+                            image,
+                            "image/png"
+                        )
+                    },
+                    timeout=TELEGRAM_TIMEOUT
                 )
 
-            logging.info("Signal successfully sent to Telegram")
+                response.raise_for_status()
 
-            return
+                result = response.json()
 
-        except (
-            requests.exceptions.RequestException,
-            ValueError,
-            RuntimeError
-        ) as exc:
+                if not result.get("ok"):
+                    raise RuntimeError(
+                        "Telegram rejected the chart"
+                    )
 
-            last_error = exc
+                logging.info(
+                    "Signal successfully sent to Telegram"
+                )
 
-            logging.warning(
-                "Telegram photo attempt %s/%s failed: %s",
-                attempt,
-                RETRY_ATTEMPTS,
-                exc
-            )
+                return
 
-            if attempt < RETRY_ATTEMPTS:
-                time.sleep(attempt * 3)
+            except (
+                requests.exceptions.RequestException,
+                ValueError,
+                RuntimeError
+            ) as exc:
 
-    raise RuntimeError(
-        f"Telegram photo delivery failed: {last_error}"
-    )
+                last_error = exc
+
+                logging.warning(
+                    "Telegram photo attempt %s/%s failed: %s",
+                    attempt,
+                    RETRY_ATTEMPTS,
+                    exc
+                )
+
+                if attempt < RETRY_ATTEMPTS:
+                    time.sleep(attempt * 3)
+
+        raise RuntimeError(
+            f"Telegram photo delivery failed: {last_error}"
+        )
+
+    finally:
+        image.close()
 
 
 # =========================================================
