@@ -368,35 +368,34 @@ def analyze():
         up30,
         down30
     )
-
     # -----------------------------------------------------
-    # 15m STRUCTURE BREAKOUT
+    # 5m STRUCTURE BREAKOUT - PREVIOUS 12 CANDLES
     # -----------------------------------------------------
 
-    last15 = b15[-1]
+    last5 = b5[-1]
 
-    previous15 = b15[-21:-1]
+    previous5 = b5[-13:-1]
 
-    if len(previous15) != 20:
-        logging.warning("Not enough candles for 15m structure")
+    if len(previous5) != 12:
+        logging.warning("Not enough candles for 5m structure")
         return None
 
-    resistance15 = max(
-        bar["high"] for bar in previous15
+    resistance5 = max(
+        bar["high"] for bar in previous5
     )
 
-    support15 = min(
-        bar["low"] for bar in previous15
+    support5 = min(
+        bar["low"] for bar in previous5
     )
 
     buy_structure = (
-        last15["close"] > resistance15
-        and last15["close"] > last15["open"]
+        last5["close"] > resistance5
+        and last5["close"] > last5["open"]
     )
 
     sell_structure = (
-        last15["close"] < support15
-        and last15["close"] < last15["open"]
+        last5["close"] < support5
+        and last5["close"] < last5["open"]
     )
 
     # -----------------------------------------------------
@@ -733,7 +732,7 @@ def send_signal(signal):
         f"ATR: {signal['atr']:.2f}\n"
         f"Risk: {signal['risk']:.2f}\n\n"
         "30m: Price position relative to EMA20 confirmed\n"
-        "15m: Structure breakout confirmed\n"
+        "5m: 12-candle structure breakout confirmed\n"
         "5m: Momentum >= 3x previous 5 candles\n"
         "1m: Entry confirmation\n\n"
         "⚠️ Experimental market analysis. "
