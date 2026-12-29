@@ -2,6 +2,8 @@
 import os
 import time
 import math
+import json
+import base64
 import logging
 import requests
 
@@ -10,14 +12,21 @@ from datetime import datetime, timezone, timedelta
 
 # =====================================================
 # GOLD FVG SCALPING WATCH
-# Independent strategy - XAUUSD
+# Independent XAUUSD strategy
 # =====================================================
 
 TOKEN = os.getenv("TELEGRAM_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
+GITHUB_REPOSITORY = os.getenv("GITHUB_REPOSITORY")
+GITHUB_REF_NAME = os.getenv("GITHUB_REF_NAME", "main")
+
 BASE = "https://biquote.io/api"
 SYMBOL = "XAUUSD"
+
+STATE_PATH = ".github/gold_fvg_state.json"
+STATE_LIMIT = 100
 
 TIMEOUT = (10, 30)
 RETRIES = 3
@@ -37,8 +46,6 @@ MAX_SETUP_AGE = 12
 MAX_ENTRY_FVG_AGE = 5
 ORDER_EXPIRY = 5
 
-MAX_SPREAD_ATR = 0.20
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s"
@@ -46,7 +53,7 @@ logging.basicConfig(
 
 session = requests.Session()
 session.headers.update({
-    "User-Agent": "Gold-FVG-Watch/1.0"
+    "User-Agent": "Gold-FVG-Watch/2.0"
 })
 
 
@@ -59,7 +66,6 @@ def request_retry(method, url, **kwargs):
     error = None
 
     for attempt in range(1, RETRIES + 1):
-
         try:
             response = session.request(
                 method,
@@ -71,7 +77,6 @@ def request_retry(method, url, **kwargs):
             return response
 
         except requests.RequestException as exc:
-
             error = exc
 
             logging.warning(
@@ -125,7 +130,6 @@ def get_bars(interval):
             continue
 
         try:
-
             timestamp = datetime.fromisoformat(
                 item["openTime"].replace(
                     "Z", "+00:00"
@@ -147,9 +151,7 @@ def get_bars(interval):
                 candle["close"]
             ]
 
-            if not all(
-                math.isfinite(x) for x in values
-            ):
+            if not all(math.isfinite(x) for x in values):
                 continue
 
             if candle["high"] < max(values):
@@ -221,12 +223,8 @@ def calculate_atr(bars, period=14):
 
         tr = max(
             current["high"] - current["low"],
-            abs(
-                current["high"] - previous["close"]
-            ),
-            abs(
-                current["low"] - previous["close"]
-            )
+            abs(current["high"] - previous["close"]),
+            abs(current["low"] - previous["close"])
         )
 
         ranges.append(tr)
@@ -235,7 +233,7 @@ def calculate_atr(bars, period=14):
 
 
 # =====================================================
-# PIVOT DETECTION
+# PIVOTS
 # =====================================================
 
 def pivot_low(bars, index):
@@ -248,18 +246,12 @@ def pivot_low(bars, index):
 
     value = bars[index]["low"]
 
-    left = bars[
-        index - PIVOT_LEFT:index
-    ]
-
-    right = bars[
-        index + 1:index + PIVOT_RIGHT + 1
-    ]
+    left = bars[index-PIVOT_LEFT:index]
+    right = bars[index+1:index+PIVOT_RIGHT+1]
 
     return (
         all(value < x["low"] for x in left)
-        and
-        all(value < x["low"] for x in right)
+        and all(value < x["low"] for x in right)
     )
 
 
@@ -273,23 +265,17 @@ def pivot_high(bars, index):
 
     value = bars[index]["high"]
 
-    left = bars[
-        index - PIVOT_LEFT:index
-    ]
-
-    right = bars[
-        index + 1:index + PIVOT_RIGHT + 1
-    ]
+    left = bars[index-PIVOT_LEFT:index]
+    right = bars[index+1:index+PIVOT_RIGHT+1]
 
     return (
         all(value > x["high"] for x in left)
-        and
-        all(value > x["high"] for x in right)
+        and all(value > x["high"] for x in right)
     )
 
 
 # =====================================================
-# FVG DETECTION
+# FVG
 # =====================================================
 
 def detect_fvg(bars, index, direction):
@@ -326,7 +312,7 @@ def detect_fvg(bars, index, direction):
 
 
 # =====================================================
-# DISPLACEMENT FILTER
+# DISPLACEMENT
 # =====================================================
 
 def displacement(bars, index, direction):
@@ -338,16 +324,12 @@ def displacement(bars, index, direction):
 
     bodies = [
         abs(x["close"] - x["open"])
-        for x in bars[
-            index - BODY_LOOKBACK:index
-        ]
+        for x in bars[index-BODY_LOOKBACK:index]
     ]
 
     average = sum(bodies) / len(bodies)
 
-    body = abs(
-        candle["close"] - candle["open"]
-    )
+    body = abs(candle["close"] - candle["open"])
 
     if average <= 0:
         return False
@@ -362,19 +344,17 @@ def displacement(bars, index, direction):
 
 
 # =====================================================
-# LIQUIDITY SWEEP + MSS + 5M FVG
+# 5M LIQUIDITY SWEEP + MSS + FVG
 # =====================================================
 
 def find_setup(bars):
 
     setups = []
-
-    # Use only closed candles.
     last_index = len(bars) - 1
 
     for i in range(20, last_index + 1):
 
-        # BUY SETUP
+        # BUY: sweep below a confirmed swing low
         for p in range(
             max(PIVOT_LEFT, i - 15),
             i - PIVOT_RIGHT
@@ -384,7 +364,6 @@ def find_setup(bars):
                 continue
 
             swing = bars[p]["low"]
-
             sweep = bars[i]
 
             if not (
@@ -393,7 +372,6 @@ def find_setup(bars):
             ):
                 continue
 
-            # Find a previous confirmed swing high.
             highs = [
                 bars[j]["high"]
                 for j in range(
@@ -408,36 +386,36 @@ def find_setup(bars):
 
             resistance = max(highs)
 
-            # MSS must occur after the sweep.
-            for k in range(i + 1, min(i + 7, last_index + 1)):
+            for k in range(
+                i + 1,
+                min(i + 7, last_index + 1)
+            ):
 
                 if bars[k]["close"] <= resistance:
                     continue
 
-                for f in range(k, min(k + 4, last_index + 1)):
+                for f in range(
+                    k,
+                    min(k + 4, last_index + 1)
+                ):
 
-                    if not displacement(
-                        bars, f, "BUY"
-                    ):
+                    if not displacement(bars, f, "BUY"):
                         continue
 
-                    gap = detect_fvg(
-                        bars, f, "BUY"
-                    )
+                    gap = detect_fvg(bars, f, "BUY")
 
                     if not gap:
                         continue
 
-                    volatility = calculate_atr(
+                    atr = calculate_atr(
                         bars[:f + 1],
                         ATR_PERIOD
                     )
 
-                    if (
-                        volatility <= 0
-                        or gap["high"] - gap["low"]
-                        < volatility * MIN_FVG_ATR
-                    ):
+                    if atr <= 0:
+                        continue
+
+                    if gap["high"] - gap["low"] < atr * MIN_FVG_ATR:
                         continue
 
                     setups.append({
@@ -452,7 +430,7 @@ def find_setup(bars):
 
                 break
 
-        # SELL SETUP
+        # SELL: sweep above a confirmed swing high
         for p in range(
             max(PIVOT_LEFT, i - 15),
             i - PIVOT_RIGHT
@@ -462,7 +440,6 @@ def find_setup(bars):
                 continue
 
             swing = bars[p]["high"]
-
             sweep = bars[i]
 
             if not (
@@ -485,35 +462,36 @@ def find_setup(bars):
 
             support = min(lows)
 
-            for k in range(i + 1, min(i + 7, last_index + 1)):
+            for k in range(
+                i + 1,
+                min(i + 7, last_index + 1)
+            ):
 
                 if bars[k]["close"] >= support:
                     continue
 
-                for f in range(k, min(k + 4, last_index + 1)):
+                for f in range(
+                    k,
+                    min(k + 4, last_index + 1)
+                ):
 
-                    if not displacement(
-                        bars, f, "SELL"
-                    ):
+                    if not displacement(bars, f, "SELL"):
                         continue
 
-                    gap = detect_fvg(
-                        bars, f, "SELL"
-                    )
+                    gap = detect_fvg(bars, f, "SELL")
 
                     if not gap:
                         continue
 
-                    volatility = calculate_atr(
+                    atr = calculate_atr(
                         bars[:f + 1],
                         ATR_PERIOD
                     )
 
-                    if (
-                        volatility <= 0
-                        or gap["high"] - gap["low"]
-                        < volatility * MIN_FVG_ATR
-                    ):
+                    if atr <= 0:
+                        continue
+
+                    if gap["high"] - gap["low"] < atr * MIN_FVG_ATR:
                         continue
 
                     setups.append({
@@ -531,7 +509,6 @@ def find_setup(bars):
     if not setups:
         return None
 
-    # Most recent setup first.
     setups.sort(
         key=lambda x: x["index"],
         reverse=True
@@ -545,26 +522,16 @@ def find_setup(bars):
             continue
 
         gap = setup["gap"]
-
-        # Invalidate fully crossed 5m FVG.
-        later = bars[
-            setup["index"] + 1:
-        ]
+        later = bars[setup["index"] + 1:]
 
         if setup["direction"] == "BUY":
 
-            if any(
-                x["low"] <= gap["low"]
-                for x in later
-            ):
+            if any(x["low"] <= gap["low"] for x in later):
                 continue
 
         else:
 
-            if any(
-                x["high"] >= gap["high"]
-                for x in later
-            ):
+            if any(x["high"] >= gap["high"] for x in later):
                 continue
 
         return setup
@@ -573,7 +540,7 @@ def find_setup(bars):
 
 
 # =====================================================
-# 1M RETRACEMENT + ENTRY FVG
+# 1M RETRACEMENT + FVG
 # =====================================================
 
 def find_entry_fvg(bars, setup):
@@ -581,12 +548,10 @@ def find_entry_fvg(bars, setup):
     gap5 = setup["gap"]
     direction = setup["direction"]
 
-    start_time = gap5["time"]
-
     start = next(
         (
             i for i, bar in enumerate(bars)
-            if bar["time"] >= start_time
+            if bar["time"] >= gap5["time"]
         ),
         None
     )
@@ -594,47 +559,42 @@ def find_entry_fvg(bars, setup):
     if start is None:
         return None
 
-    retraced = False
-
+    retrace_index = None
     latest = len(bars) - 1
 
     for i in range(start, latest + 1):
 
         candle = bars[i]
 
-        # Wait for price to enter the 5m FVG.
-        if (
-            candle["low"] <= gap5["high"]
-            and candle["high"] >= gap5["low"]
-        ):
-            retraced = True
+        # First wait for price to enter the 5m FVG.
+        if retrace_index is None:
 
-        if not retraced:
+            if (
+                candle["low"] <= gap5["high"]
+                and candle["high"] >= gap5["low"]
+            ):
+                retrace_index = i
+
             continue
 
-        gap1 = detect_fvg(
-            bars, i, direction
-        )
+        # The 1m FVG must form after the retracement candle.
+        if i <= retrace_index:
+            continue
+
+        gap1 = detect_fvg(bars, i, direction)
 
         if not gap1:
             continue
 
-        volatility = calculate_atr(
+        atr = calculate_atr(
             bars[:i + 1],
             ATR_PERIOD
         )
 
-        if volatility <= 0:
+        if atr <= 0:
             continue
 
-        if (
-            gap1["high"] - gap1["low"]
-            < volatility * MIN_FVG_ATR
-        ):
-            continue
-
-        # 1m FVG must form after 5m retracement.
-        if i <= start:
+        if gap1["high"] - gap1["low"] < atr * MIN_FVG_ATR:
             continue
 
         age = latest - i
@@ -642,23 +602,16 @@ def find_entry_fvg(bars, setup):
         if age > MAX_ENTRY_FVG_AGE:
             continue
 
-        # Check if FVG was already completely filled.
         later = bars[i + 1:]
 
         if direction == "BUY":
 
-            if any(
-                x["low"] <= gap1["low"]
-                for x in later
-            ):
+            if any(x["low"] <= gap1["low"] for x in later):
                 continue
 
         else:
 
-            if any(
-                x["high"] >= gap1["high"]
-                for x in later
-            ):
+            if any(x["high"] >= gap1["high"] for x in later):
                 continue
 
         return gap1
@@ -672,30 +625,21 @@ def find_entry_fvg(bars, setup):
 
 def calculate_levels(bars, direction, entry):
 
-    volatility = calculate_atr(
-        bars, ATR_PERIOD
-    )
+    atr = calculate_atr(bars, ATR_PERIOD)
 
-    if volatility <= 0:
+    if atr <= 0:
         return None
 
     recent = bars[-8:]
-
-    buffer = volatility * SL_BUFFER_ATR
+    buffer = atr * SL_BUFFER_ATR
 
     if direction == "BUY":
 
-        swing = min(
-            x["low"] for x in recent
-        )
-
+        swing = min(x["low"] for x in recent)
         sl = swing - buffer
         risk = entry - sl
 
-        if risk <= 0:
-            return None
-
-        if risk > volatility * MAX_STOP_ATR:
+        if risk <= 0 or risk > atr * MAX_STOP_ATR:
             return None
 
         tp1 = entry + risk
@@ -703,17 +647,11 @@ def calculate_levels(bars, direction, entry):
 
     else:
 
-        swing = max(
-            x["high"] for x in recent
-        )
-
+        swing = max(x["high"] for x in recent)
         sl = swing + buffer
         risk = sl - entry
 
-        if risk <= 0:
-            return None
-
-        if risk > volatility * MAX_STOP_ATR:
+        if risk <= 0 or risk > atr * MAX_STOP_ATR:
             return None
 
         tp1 = entry - risk
@@ -724,12 +662,12 @@ def calculate_levels(bars, direction, entry):
         "tp1": tp1,
         "tp2": tp2,
         "risk": risk,
-        "atr": volatility
+        "atr": atr
     }
 
 
 # =====================================================
-# MAIN ANALYSIS
+# ANALYSIS
 # =====================================================
 
 def analyze():
@@ -760,18 +698,14 @@ def analyze():
         return None
 
     direction = setup["direction"]
-
     entry = gap1["mid"]
-
     current = b1[-1]["close"]
 
-    # Limit order must not have already been touched.
+    # Do not alert if the proposed midpoint has already passed.
     if direction == "BUY" and current <= entry:
-        logging.info("BUY midpoint already passed")
         return None
 
     if direction == "SELL" and current >= entry:
-        logging.info("SELL midpoint already passed")
         return None
 
     levels = calculate_levels(
@@ -784,7 +718,6 @@ def analyze():
         logging.info("Invalid or oversized stop loss")
         return None
 
-    # Reject if 5m FVG is no longer relevant.
     if direction == "BUY":
 
         if current < setup["gap"]["low"]:
@@ -795,7 +728,7 @@ def analyze():
         if current > setup["gap"]["high"]:
             return None
 
-    signal = {
+    return {
         "direction": direction,
         "entry": entry,
         "fvg_low": gap1["low"],
@@ -811,9 +744,104 @@ def analyze():
         "atr": levels["atr"]
     }
 
-    logging.info("VALID FVG SETUP FOUND")
 
-    return signal
+# =====================================================
+# PERSISTENT DUPLICATE PROTECTION
+# =====================================================
+
+def signal_fingerprint(signal):
+
+    return "|".join([
+        signal["direction"],
+        signal["fvg_time"].isoformat(),
+        f'{signal["setup_low"]:.2f}',
+        f'{signal["setup_high"]:.2f}',
+        f'{signal["fvg_low"]:.2f}',
+        f'{signal["fvg_high"]:.2f}'
+    ])
+
+
+def github_headers():
+
+    if not GITHUB_TOKEN or not GITHUB_REPOSITORY:
+        raise RuntimeError("GitHub state configuration missing")
+
+    return {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28"
+    }
+
+
+def load_signal_state():
+
+    url = (
+        f"https://api.github.com/repos/"
+        f"{GITHUB_REPOSITORY}/contents/{STATE_PATH}"
+    )
+
+    response = session.get(
+        url,
+        headers=github_headers(),
+        params={"ref": GITHUB_REF_NAME},
+        timeout=TIMEOUT
+    )
+
+    if response.status_code == 404:
+        return [], None
+
+    response.raise_for_status()
+
+    payload = response.json()
+
+    decoded = base64.b64decode(
+        payload.get("content", "")
+    ).decode("utf-8")
+
+    state = json.loads(decoded) if decoded.strip() else {}
+
+    keys = state.get("sent_signals", [])
+
+    if not isinstance(keys, list):
+        keys = []
+
+    return keys, payload.get("sha")
+
+
+def save_signal_state(keys, sha):
+
+    url = (
+        f"https://api.github.com/repos/"
+        f"{GITHUB_REPOSITORY}/contents/{STATE_PATH}"
+    )
+
+    content = json.dumps(
+        {"sent_signals": keys[-STATE_LIMIT:]},
+        ensure_ascii=False,
+        indent=2
+    )
+
+    encoded = base64.b64encode(
+        content.encode("utf-8")
+    ).decode("ascii")
+
+    payload = {
+        "message": "Update Gold FVG alert state",
+        "content": encoded,
+        "branch": GITHUB_REF_NAME
+    }
+
+    if sha:
+        payload["sha"] = sha
+
+    response = session.put(
+        url,
+        headers=github_headers(),
+        json=payload,
+        timeout=TIMEOUT
+    )
+
+    response.raise_for_status()
 
 
 # =====================================================
@@ -826,7 +854,8 @@ def send_telegram(message):
         raise RuntimeError("Telegram secrets missing")
 
     url = (
-        f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+        f"https://api.telegram.org/"
+        f"bot{TOKEN}/sendMessage"
     )
 
     response = request_retry(
@@ -873,7 +902,7 @@ def send_signal(signal):
 
         f"Risk: {signal['risk']:.2f}\n"
         f"ATR: {signal['atr']:.2f}\n"
-        f"Order expiry: {ORDER_EXPIRY} candles\n\n"
+        f"Order expiry suggestion: {ORDER_EXPIRY} candles\n\n"
 
         "⚠️ Experimental analysis only.\n"
         "No automatic trade execution."
@@ -896,12 +925,28 @@ def main():
     signal = analyze()
 
     if signal is None:
-
         logging.info("No valid FVG signal")
-
         return
 
+    key = signal_fingerprint(signal)
+
+    sent_keys, state_sha = load_signal_state()
+
+    if key in sent_keys:
+        logging.info("Duplicate setup already alerted; skipping")
+        return
+
+    # Send alert first; save state only after successful delivery.
     send_signal(signal)
+
+    sent_keys.append(key)
+
+    save_signal_state(
+        sent_keys,
+        state_sha
+    )
+
+    logging.info("FVG state saved successfully")
 
 
 if __name__ == "__main__":
