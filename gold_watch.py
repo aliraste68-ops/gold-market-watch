@@ -14,9 +14,9 @@ from matplotlib.patches import Rectangle
 from datetime import datetime, timezone, timedelta
 
 
-# =========================================================
-# CONFIGURATION
-# =========================================================
+# =====================================================
+# GOLD WATCH - 15m / 5m / 1m
+# =====================================================
 
 TOKEN = os.getenv("TELEGRAM_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
@@ -24,9 +24,17 @@ CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 BASE = "https://biquote.io/api"
 SYMBOL = "XAUUSD"
 
-MOMENTUM_MULTIPLIER = 3.0
-RETRY_ATTEMPTS = 3
+EMA_PERIOD = 20
 
+STRUCTURE_CANDLES = 6
+MOMENTUM_MULTIPLIER = 1.5
+MOMENTUM_LOOKBACK = 5
+
+ATR_PERIOD = 14
+SL_BUFFER_ATR = 0.30
+MAX_STOP_ATR = 3.0
+
+RETRY_ATTEMPTS = 3
 REQUEST_TIMEOUT = (10, 30)
 TELEGRAM_TIMEOUT = (15, 60)
 
@@ -39,13 +47,13 @@ logging.basicConfig(
 
 session = requests.Session()
 session.headers.update({
-    "User-Agent": "GoldMarketWatch/2.0"
+    "User-Agent": "GoldMarketWatch/3.0"
 })
 
 
-# =========================================================
-# NETWORK RETRY
-# =========================================================
+# =====================================================
+# NETWORK
+# =====================================================
 
 def request_with_retry(method, url, **kwargs):
 
@@ -68,7 +76,7 @@ def request_with_retry(method, url, **kwargs):
             last_error = exc
 
             logging.warning(
-                "Request failed (%s/%s): %s",
+                "Request failed %s/%s: %s",
                 attempt,
                 RETRY_ATTEMPTS,
                 exc
@@ -78,13 +86,13 @@ def request_with_retry(method, url, **kwargs):
                 time.sleep(attempt * 3)
 
     raise RuntimeError(
-        f"Network request failed after {RETRY_ATTEMPTS} attempts: {last_error}"
+        f"Network failed: {last_error}"
     )
 
 
-# =========================================================
+# =====================================================
 # CANDLE DATA
-# =========================================================
+# =====================================================
 
 def get_bars(interval):
 
@@ -100,21 +108,16 @@ def get_bars(interval):
         timeout=REQUEST_TIMEOUT
     )
 
-    try:
-        data = response.json()
-    except ValueError as exc:
-        raise RuntimeError(
-            f"BiQuote returned invalid JSON for {interval}"
-        ) from exc
+    data = response.json()
 
     if not isinstance(data, dict):
-        raise RuntimeError("Invalid BiQuote response format")
+        raise RuntimeError("Invalid BiQuote response")
 
     raw_bars = data.get("bars")
 
     if not isinstance(raw_bars, list):
         raise RuntimeError(
-            f"Missing candle list for {interval}"
+            f"Missing candles: {interval}"
         )
 
     bars = []
@@ -128,8 +131,11 @@ def get_bars(interval):
             continue
 
         try:
+
             timestamp = datetime.fromisoformat(
-                item["openTime"].replace("Z", "+00:00")
+                item["openTime"].replace(
+                    "Z", "+00:00"
+                )
             )
 
             if timestamp.tzinfo is None:
@@ -153,21 +159,18 @@ def get_bars(interval):
             ]
 
             if not all(math.isfinite(v) for v in values):
-                raise ValueError("Non-finite price")
+                continue
 
             if candle["high"] < max(values):
-                raise ValueError("Invalid candle high")
+                continue
 
             if candle["low"] > min(values):
-                raise ValueError("Invalid candle low")
+                continue
 
             bars.append(candle)
 
-        except (KeyError, TypeError, ValueError) as exc:
-
-            raise RuntimeError(
-                f"Invalid candle in {interval}: {exc}"
-            ) from exc
+        except (KeyError, TypeError, ValueError):
+            continue
 
     bars.sort(key=lambda x: x["time"])
 
@@ -180,11 +183,11 @@ def get_bars(interval):
 
     if len(bars) < MIN_CANDLES:
         raise RuntimeError(
-            f"Not enough valid candles for {interval}: {len(bars)}"
+            f"Not enough candles for {interval}: {len(bars)}"
         )
 
     logging.info(
-        "%s candles received successfully: %s",
+        "%s candles received: %s",
         interval,
         len(bars)
     )
@@ -192,32 +195,30 @@ def get_bars(interval):
     return bars
 
 
-# =========================================================
+# =====================================================
 # DATA FRESHNESS
-# =========================================================
+# =====================================================
 
-def fresh(bars, minutes):
+def fresh(bars, minutes, max_age_minutes):
 
     if not bars:
         return False
 
     last_close_time = (
-        bars[-1]["time"] + timedelta(minutes=minutes)
+        bars[-1]["time"]
+        + timedelta(minutes=minutes)
     )
 
-    now = datetime.now(timezone.utc)
-
-    age = now - last_close_time
+    age = datetime.now(timezone.utc) - last_close_time
 
     valid = (
-        timedelta(seconds=0)
-        <= age
-        <= timedelta(minutes=minutes * 4)
+        timedelta(seconds=0) <= age
+        <= timedelta(minutes=max_age_minutes)
     )
 
     if not valid:
         logging.warning(
-            "Stale candle detected: timeframe=%s age=%s",
+            "Stale data: %sm, age=%s",
             minutes,
             age
         )
@@ -225,9 +226,9 @@ def fresh(bars, minutes):
     return valid
 
 
-# =========================================================
-# INDICATORS
-# =========================================================
+# =====================================================
+# EMA
+# =====================================================
 
 def ema(values, period):
 
@@ -259,239 +260,192 @@ def ema(values, period):
     return result
 
 
-def atr(bars, period=14):
+# =====================================================
+# ATR
+# =====================================================
+
+def atr(bars, period=ATR_PERIOD):
 
     if len(bars) < period + 1:
         return 0
 
-    true_ranges = []
+    ranges = []
 
     for index in range(1, len(bars)):
 
-        high = bars[index]["high"]
-        low = bars[index]["low"]
-
-        previous_close = bars[index - 1]["close"]
+        current = bars[index]
+        previous = bars[index - 1]
 
         tr = max(
-            high - low,
-            abs(high - previous_close),
-            abs(low - previous_close)
+            current["high"] - current["low"],
+            abs(
+                current["high"]
+                - previous["close"]
+            ),
+            abs(
+                current["low"]
+                - previous["close"]
+            )
         )
 
-        true_ranges.append(tr)
+        ranges.append(tr)
 
-    return sum(true_ranges[-period:]) / period
+    return sum(ranges[-period:]) / period
 
 
-# =========================================================
-# 5 MINUTE MOMENTUM
-# =========================================================
+# =====================================================
+# 15M MAIN TREND
+# =====================================================
 
-def momentum_check(bars):
+def main_trend_15m(bars):
 
-    if len(bars) < 6:
-        return None
+    closes = [
+        candle["close"]
+        for candle in bars
+    ]
 
-    last = bars[-1]
+    ema_values = ema(closes, EMA_PERIOD)
 
-    previous_five = bars[-6:-1]
+    last_close = closes[-1]
+    last_ema = ema_values[-1]
 
-    average_range = sum(
-        bar["high"] - bar["low"]
-        for bar in previous_five
-    ) / 5
-
-    last_range = last["high"] - last["low"]
-
-    if average_range <= 0:
-        return None
-
-    if last_range < (
-        average_range * MOMENTUM_MULTIPLIER
-    ):
-        return None
-
-    if last["close"] > last["open"]:
+    if last_close > last_ema:
         return "BUY"
 
-    if last["close"] < last["open"]:
+    if last_close < last_ema:
         return "SELL"
 
     return None
 
 
-# =========================================================
-# MARKET ANALYSIS
-# =========================================================
+# =====================================================
+# 5M STRUCTURE CONFIRMATION
+# =====================================================
 
-def analyze():
+def structure_check_5m(bars, direction):
 
-    logging.info("Starting gold market analysis")
+    if len(bars) < STRUCTURE_CANDLES + 2:
+        return False
 
-    b30 = get_bars("30m")
-    b15 = get_bars("15m")
-    b5 = get_bars("5m")
-    b1 = get_bars("1m")
+    last = bars[-1]
 
-    if not fresh(b30, 30):
-        logging.warning("30m data is stale")
-        return None
-
-    if not fresh(b15, 15):
-        logging.warning("15m data is stale")
-        return None
-
-    if not fresh(b5, 5):
-        logging.warning("5m data is stale")
-        return None
-
-    if not fresh(b1, 1):
-        logging.warning("1m data is stale")
-        return None
-
-    # -----------------------------------------------------
-    # 30m MAIN TREND - EMA20 ONLY
-    # -----------------------------------------------------
-
-    close30 = [
-        bar["close"] for bar in b30
+    previous = bars[
+        -(STRUCTURE_CANDLES + 1):-1
     ]
 
-    ema20 = ema(close30, 20)
+    if direction == "BUY":
 
-    up30 = close30[-1] > ema20[-1]
-    down30 = close30[-1] < ema20[-1]
-
-    logging.info(
-        "30m EMA20 trend: BUY=%s SELL=%s",
-        up30,
-        down30
-    )
-    # -----------------------------------------------------
-    # 5m STRUCTURE BREAKOUT - PREVIOUS 12 CANDLES
-    # -----------------------------------------------------
-
-    last5 = b5[-1]
-
-    previous5 = b5[-13:-1]
-
-    if len(previous5) != 12:
-        logging.warning("Not enough candles for 5m structure")
-        return None
-
-    resistance5 = max(
-        bar["high"] for bar in previous5
-    )
-
-    support5 = min(
-        bar["low"] for bar in previous5
-    )
-
-    buy_structure = (
-        last5["close"] > resistance5
-        and last5["close"] > last5["open"]
-    )
-
-    sell_structure = (
-        last5["close"] < support5
-        and last5["close"] < last5["open"]
-    )
-
-    # -----------------------------------------------------
-    # 5m MOMENTUM
-    # -----------------------------------------------------
-
-    momentum_direction = momentum_check(b5)
-
-    # -----------------------------------------------------
-    # 1m ENTRY CONFIRMATION
-    # -----------------------------------------------------
-
-    last1 = b1[-1]
-    previous1 = b1[-2]
-
-    buy_entry = (
-        last1["close"] > last1["open"]
-        and last1["close"] > previous1["high"]
-    )
-
-    sell_entry = (
-        last1["close"] < last1["open"]
-        and last1["close"] < previous1["low"]
-    )
-
-    # -----------------------------------------------------
-    # FINAL DIRECTION
-    # -----------------------------------------------------
-
-    direction = None
-
-    if (
-        up30
-        and buy_structure
-        and momentum_direction == "BUY"
-        and buy_entry
-    ):
-
-        direction = "BUY"
-
-    elif (
-        down30
-        and sell_structure
-        and momentum_direction == "SELL"
-        and sell_entry
-    ):
-
-        direction = "SELL"
-
-    if direction is None:
-
-        logging.info(
-            "No valid setup | EMA20 trend=%s | "
-            "15m BUY=%s SELL=%s | Momentum=%s | "
-            "1m BUY=%s SELL=%s",
-            "BUY" if up30 else "SELL" if down30 else "NEUTRAL",
-            buy_structure,
-            sell_structure,
-            momentum_direction,
-            buy_entry,
-            sell_entry
+        resistance = max(
+            x["high"] for x in previous
         )
 
-        return None
+        return (
+            last["close"] > resistance
+            and last["close"] > last["open"]
+        )
 
-    # -----------------------------------------------------
-    # STOP LOSS AND TARGETS
-    # -----------------------------------------------------
+    support = min(
+        x["low"] for x in previous
+    )
 
-    volatility = atr(b1)
+    return (
+        last["close"] < support
+        and last["close"] < last["open"]
+    )
+
+
+# =====================================================
+# 5M MOMENTUM
+# =====================================================
+
+def momentum_check_5m(bars, direction):
+
+    if len(bars) < MOMENTUM_LOOKBACK + 2:
+        return False
+
+    last = bars[-1]
+
+    previous = bars[
+        -(MOMENTUM_LOOKBACK + 1):-1
+    ]
+
+    average_range = sum(
+        x["high"] - x["low"]
+        for x in previous
+    ) / len(previous)
+
+    last_range = last["high"] - last["low"]
+
+    if average_range <= 0:
+        return False
+
+    if last_range < (
+        average_range * MOMENTUM_MULTIPLIER
+    ):
+        return False
+
+    if direction == "BUY":
+        return last["close"] > last["open"]
+
+    return last["close"] < last["open"]
+
+
+# =====================================================
+# 1M ENTRY CONFIRMATION
+# =====================================================
+
+def entry_check_1m(bars, direction):
+
+    if len(bars) < 3:
+        return False
+
+    last = bars[-1]
+    previous = bars[-2]
+
+    if direction == "BUY":
+
+        return (
+            last["close"] > last["open"]
+            and last["close"] > previous["high"]
+        )
+
+    return (
+        last["close"] < last["open"]
+        and last["close"] < previous["low"]
+    )
+
+
+# =====================================================
+# STOP LOSS AND TARGETS
+# =====================================================
+
+def calculate_levels(bars, direction, entry):
+
+    volatility = atr(bars)
 
     if volatility <= 0:
-        logging.warning("Invalid ATR")
         return None
 
-    entry = last1["close"]
+    recent = bars[-8:]
 
-    recent = b1[-8:]
-
-    buffer = volatility * 0.3
+    buffer = volatility * SL_BUFFER_ATR
 
     if direction == "BUY":
 
         swing = min(
-            bar["low"] for bar in recent
+            x["low"] for x in recent
         )
 
         sl = swing - buffer
-
         risk = entry - sl
 
         if risk <= 0:
             return None
 
-        if risk > volatility * 3:
-            logging.info("BUY rejected: stop loss too wide")
+        if risk > volatility * MAX_STOP_ATR:
+            logging.info(
+                "BUY rejected: stop too wide"
+            )
             return None
 
         tp1 = entry + risk
@@ -500,69 +454,170 @@ def analyze():
     else:
 
         swing = max(
-            bar["high"] for bar in recent
+            x["high"] for x in recent
         )
 
         sl = swing + buffer
-
         risk = sl - entry
 
         if risk <= 0:
             return None
 
-        if risk > volatility * 3:
-            logging.info("SELL rejected: stop loss too wide")
+        if risk > volatility * MAX_STOP_ATR:
+            logging.info(
+                "SELL rejected: stop too wide"
+            )
             return None
 
         tp1 = entry - risk
         tp2 = entry - risk * 2
 
-    zone = volatility * 0.10
-
-    signal = {
-        "direction": direction,
-        "score": 100,
-        "entry": entry,
-        "zone_low": entry - zone,
-        "zone_high": entry + zone,
+    return {
         "sl": sl,
         "tp1": tp1,
         "tp2": tp2,
         "risk": risk,
-        "atr": volatility,
-        "b30": b30,
+        "atr": volatility
+    }
+
+
+# =====================================================
+# ANALYSIS
+# =====================================================
+
+def analyze():
+
+    logging.info(
+        "GOLD WATCH 15m / 5m / 1m STARTED"
+    )
+
+    b15 = get_bars("15m")
+    b5 = get_bars("5m")
+    b1 = get_bars("1m")
+
+    if not fresh(b15, 15, 45):
+        logging.warning("15m data stale")
+        return None
+
+    if not fresh(b5, 5, 15):
+        logging.warning("5m data stale")
+        return None
+
+    if not fresh(b1, 1, 7):
+        logging.warning("1m data stale")
+        return None
+
+    # 15m MAIN TREND
+
+    trend = main_trend_15m(b15)
+
+    logging.info(
+        "15m MAIN TREND: %s",
+        trend
+    )
+
+    if trend is None:
+        logging.info("15m trend is neutral")
+        return None
+
+    # 5m STRUCTURE
+
+    structure_ok = structure_check_5m(
+        b5,
+        trend
+    )
+
+    # 5m MOMENTUM
+
+    momentum_ok = momentum_check_5m(
+        b5,
+        trend
+    )
+
+    logging.info(
+        "5m confirmation: structure=%s momentum=%s",
+        structure_ok,
+        momentum_ok
+    )
+
+    if not structure_ok or not momentum_ok:
+        logging.info(
+            "5m confirmation failed"
+        )
+        return None
+
+    # 1m ENTRY
+
+    entry_ok = entry_check_1m(
+        b1,
+        trend
+    )
+
+    logging.info(
+        "1m entry confirmation: %s",
+        entry_ok
+    )
+
+    if not entry_ok:
+        logging.info(
+            "1m entry confirmation failed"
+        )
+        return None
+
+    # PRICE AND RISK
+
+    entry = b1[-1]["close"]
+
+    levels = calculate_levels(
+        b1,
+        trend,
+        entry
+    )
+
+    if not levels:
+        logging.info(
+            "Stop loss or ATR validation failed"
+        )
+        return None
+
+    signal = {
+        "direction": trend,
+        "entry": entry,
+        "zone_low": entry - levels["atr"] * 0.10,
+        "zone_high": entry + levels["atr"] * 0.10,
+        "sl": levels["sl"],
+        "tp1": levels["tp1"],
+        "tp2": levels["tp2"],
+        "risk": levels["risk"],
+        "atr": levels["atr"],
         "b15": b15,
         "b5": b5,
         "b1": b1
     }
 
     logging.info(
-        "Valid setup found: %s",
-        direction
+        "VALID GOLD SIGNAL: %s",
+        trend
     )
 
     return signal
 
 
-# =========================================================
-# CHART GENERATION
-# =========================================================
+# =====================================================
+# CHART
+# =====================================================
 
 def draw_chart(signal):
 
     fig, axes = plt.subplots(
-        4,
+        3,
         1,
-        figsize=(14, 13),
-        gridspec_kw={
-            "height_ratios": [1, 1, 1, 1.2]
-        }
+        figsize=(14, 11)
     )
 
     datasets = [
-        (signal["b30"], "30 MIN - EMA20 MAIN TREND"),
-        (signal["b15"], "15 MIN - STRUCTURE"),
-        (signal["b5"], "5 MIN - MOMENTUM"),
+        (signal["b15"], "15 MIN - MAIN TREND"),
+        (signal["b5"], "5 MIN - CONFIRMATION"),
         (signal["b1"], "1 MIN - ENTRY")
     ]
 
@@ -626,15 +681,11 @@ def draw_chart(signal):
                 len(bars) + 2
             )
 
-            ax.xaxis.set_major_locator(
-                plt.MaxNLocator(8)
-            )
-
-        ax = axes[3]
+        ax = axes[-1]
 
         levels = [
             ("Entry", signal["entry"], "blue"),
-            ("Stop Loss", signal["sl"], "red"),
+            ("SL", signal["sl"], "red"),
             ("TP1", signal["tp1"], "green"),
             ("TP2", signal["tp2"], "darkgreen")
         ]
@@ -664,8 +715,7 @@ def draw_chart(signal):
         )
 
         fig.suptitle(
-            f"XAUUSD | {signal['direction']} | "
-            f"Score {signal['score']}",
+            f"XAUUSD | {signal['direction']}",
             fontsize=14
         )
 
@@ -685,18 +735,18 @@ def draw_chart(signal):
         return image
 
     finally:
-
         plt.close(fig)
 
 
-# =========================================================
-# TELEGRAM MESSAGE
-# =========================================================
+# =====================================================
+# TELEGRAM
+# =====================================================
 
 def telegram_send_message(message):
 
     url = (
-        f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+        f"https://api.telegram.org/"
+        f"bot{TOKEN}/sendMessage"
     )
 
     response = request_with_retry(
@@ -709,11 +759,9 @@ def telegram_send_message(message):
         timeout=TELEGRAM_TIMEOUT
     )
 
-    result = response.json()
-
-    if not result.get("ok"):
+    if not response.json().get("ok"):
         raise RuntimeError(
-            "Telegram message was rejected"
+            "Telegram message rejected"
         )
 
 
@@ -722,19 +770,25 @@ def send_signal(signal):
     caption = (
         f"🟡 GOLD WATCH | {signal['direction']}\n"
         f"Symbol: XAUUSD\n"
-        f"Score: {signal['score']}/100\n\n"
-        f"Entry zone: {signal['zone_low']:.2f}"
-        f" - {signal['zone_high']:.2f}\n"
-        f"Entry confirmation: {signal['entry']:.2f}\n"
+        f"Score: 100/100\n\n"
+
+        f"Entry zone: "
+        f"{signal['zone_low']:.2f} - "
+        f"{signal['zone_high']:.2f}\n"
+
+        f"Entry: {signal['entry']:.2f}\n"
         f"Stop Loss: {signal['sl']:.2f}\n"
         f"TP1: {signal['tp1']:.2f}\n"
         f"TP2: {signal['tp2']:.2f}\n\n"
+
         f"ATR: {signal['atr']:.2f}\n"
         f"Risk: {signal['risk']:.2f}\n\n"
-        "30m: Price position relative to EMA20 confirmed\n"
-        "5m: 12-candle structure breakout confirmed\n"
-        "5m: Momentum >= 3x previous 5 candles\n"
-        "1m: Entry confirmation\n\n"
+
+        "15m: Main trend EMA20 confirmed\n"
+        "5m: 6-candle structure confirmed\n"
+        "5m: Momentum >= 1.5x previous 5 candles\n"
+        "1m: Entry candle confirmed\n\n"
+
         "⚠️ Experimental market analysis. "
         "Not a guaranteed trading signal."
     )
@@ -742,14 +796,18 @@ def send_signal(signal):
     image = draw_chart(signal)
 
     url = (
-        f"https://api.telegram.org/bot{TOKEN}/sendPhoto"
+        f"https://api.telegram.org/"
+        f"bot{TOKEN}/sendPhoto"
     )
-
-    last_error = None
 
     try:
 
-        for attempt in range(1, RETRY_ATTEMPTS + 1):
+        last_error = None
+
+        for attempt in range(
+            1,
+            RETRY_ATTEMPTS + 1
+        ):
 
             try:
 
@@ -773,15 +831,13 @@ def send_signal(signal):
 
                 response.raise_for_status()
 
-                result = response.json()
-
-                if not result.get("ok"):
+                if not response.json().get("ok"):
                     raise RuntimeError(
-                        "Telegram rejected the chart"
+                        "Telegram rejected chart"
                     )
 
                 logging.info(
-                    "Signal successfully sent to Telegram"
+                    "Telegram signal sent successfully"
                 )
 
                 return
@@ -795,9 +851,8 @@ def send_signal(signal):
                 last_error = exc
 
                 logging.warning(
-                    "Telegram photo attempt %s/%s failed: %s",
+                    "Telegram attempt %s failed: %s",
                     attempt,
-                    RETRY_ATTEMPTS,
                     exc
                 )
 
@@ -805,79 +860,72 @@ def send_signal(signal):
                     time.sleep(attempt * 3)
 
         raise RuntimeError(
-            f"Telegram photo delivery failed: {last_error}"
+            f"Telegram delivery failed: {last_error}"
         )
 
     finally:
         image.close()
 
 
-# =========================================================
-# ERROR REPORTING
-# =========================================================
+# =====================================================
+# ERROR ALERT
+# =====================================================
 
 def send_error_alert(error):
 
     if not TOKEN or not CHAT_ID:
-        logging.error(
-            "Cannot send error alert: Telegram secrets missing"
-        )
         return
-
-    message = (
-        "⚠️ GOLD WATCH ERROR\n"
-        "The analysis process failed.\n\n"
-        f"Error: {str(error)[:700]}\n\n"
-        "Check GitHub Actions logs."
-    )
 
     try:
 
-        telegram_send_message(message)
-
-        logging.info("Error alert sent to Telegram")
+        telegram_send_message(
+            "⚠️ GOLD WATCH ERROR\n"
+            f"{str(error)[:700]}"
+        )
 
     except Exception as exc:
 
         logging.error(
-            "Could not send error alert: %s",
+            "Error alert failed: %s",
             exc
         )
 
 
-# =========================================================
+# =====================================================
 # MAIN
-# =========================================================
+# =====================================================
 
 def main():
 
     if not TOKEN or not CHAT_ID:
-
         raise RuntimeError(
-            "TELEGRAM_TOKEN or TELEGRAM_CHAT_ID is missing"
+            "Telegram secrets missing"
         )
 
-    logging.info("GOLD WATCH STARTED")
+    logging.info(
+        "GOLD WATCH 15m / 5m / 1m"
+    )
 
     signal = analyze()
 
     if signal is None:
 
         logging.info(
-            "No valid setup. No Telegram signal sent."
+            "No valid setup. No signal sent."
         )
 
         return
 
     send_signal(signal)
 
-    logging.info("GOLD WATCH FINISHED SUCCESSFULLY")
+    logging.info(
+        "GOLD WATCH FINISHED SUCCESSFULLY"
+    )
 
 
 if __name__ == "__main__":
 
     try:
-
         main()
 
     except Exception as exc:
@@ -893,5 +941,4 @@ if __name__ == "__main__":
         raise
 
     finally:
-
         session.close()
